@@ -9,7 +9,7 @@ import sys
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
 
-from gui import MainWindow
+from gui_modern import ModernWindow
 
 
 def main():
@@ -17,7 +17,7 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")  # Consistent cross-platform look
 
-    window = MainWindow()
+    window = ModernWindow()
     window.show()
 
     sys.exit(app.exec())

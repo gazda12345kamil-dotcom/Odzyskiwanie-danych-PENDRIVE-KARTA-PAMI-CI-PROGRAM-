@@ -6,9 +6,16 @@ Auto-detects system resources for optimal scan speed.
 
 import os
 import time
-import ctypes
+import psutil
 
 from PyQt6.QtCore import QThread, pyqtSignal
+
+# Try importing Pillow for smart naming and validation
+try:
+    from PIL import Image, ExifTags
+    HAS_PILLOW = True
+except ImportError:
+    HAS_PILLOW = False
 
 
 # ── File Signatures ──────────────────────────────────────────────────────────
@@ -35,6 +42,21 @@ SIGNATURES = {
         "max_size": 20 * 1024 * 1024,
         "min_size": 128,
     },
+    "webp": {
+        "header": b"RIFF",
+        "footer": None,     # RIFF uses size in header
+        "ext": ".webp",
+        "max_size": 20 * 1024 * 1024,
+        "min_size": 12,     # RIFF + size + WEBP
+    },
+    "zip": {
+        # Covers DOCX, XLSX, PPTX, JAR, ODT, etc.
+        "header": b"\x50\x4B\x03\x04",
+        "footer": b"\x50\x4B\x05\x06", # End of Central Directory
+        "ext": ".zip",
+        "max_size": 1024 * 1024 * 1024, # 1 GB
+        "min_size": 22,
+    },
 }
 
 
@@ -44,27 +66,11 @@ OVERLAP = 1024       # Overlap between chunks to catch split signatures
 def _auto_chunk_size() -> tuple[int, str]:
     """
     Detect available system RAM and return an optimal (chunk_size, label).
-    Uses Windows API via ctypes for accurate free RAM detection.
-    Falls back to conservative defaults.
+    Uses psutil for cross-platform support.
     """
     try:
-        class MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        stat = MEMORYSTATUSEX()
-        stat.dwLength = ctypes.sizeof(stat)
-        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
-        avail_mb = stat.ullAvailPhys / (1024 * 1024)
+        mem = psutil.virtual_memory()
+        avail_mb = mem.available / (1024 * 1024)
 
         if avail_mb >= 512:
             return 16 * 1024 * 1024, f"Turbo (16 MB bufor, dostępne RAM: {avail_mb:.0f} MB)"
@@ -75,6 +81,14 @@ def _auto_chunk_size() -> tuple[int, str]:
     except Exception:
         # Fallback: conservative chunk size
         return 65536, "Oszczędny (64 KB bufor, brak detekcji RAM)"
+
+
+def _clean_filename(name: str) -> str:
+    """Sanitize filename to be safe for filesystem."""
+    safe_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+    cleaned = "".join(c for c in name if c in safe_chars)
+    return cleaned[:50]  # Limit length
+
 
 
 class ScanWorker(QThread):
@@ -94,6 +108,7 @@ class ScanWorker(QThread):
     progress      = pyqtSignal(int)
     log_message   = pyqtSignal(str)
     file_found    = pyqtSignal(str)
+    found_offset  = pyqtSignal(int)  # New: for Sector Map
     scan_finished = pyqtSignal()
     scan_error    = pyqtSignal(str)
     stats_update  = pyqtSignal(int, float, int)
@@ -260,6 +275,23 @@ class ScanWorker(QThread):
                 
             return False
             
+        elif sig_name == "zip":
+            # Header is PK\x03\x04.
+            # ZIPs are messy. We assume it's valid if header matches.
+            return True
+            
+        elif sig_name == "webp":
+            # Header is RIFF (4 bytes) + Size (4 bytes) + WEBP (4 bytes)
+            # Check for 'WEBP' at offset 8
+            if relative_offset + 12 > len(data):
+                return False
+            
+            # Check 'WEBP' signature
+            if data[relative_offset + 8 : relative_offset + 12] != b"WEBP":
+                return False
+                
+            return True
+
         return True # Default to True for unknown types if any
 
     # ── signature detection inside a data window ─────────────────────────
@@ -272,6 +304,10 @@ class ScanWorker(QThread):
                 if pos == -1:
                     break
                 
+                # Check stop flag in inner loop
+                if self._stop_flag:
+                    return
+
                 # VALIDATE HEADER BEFORE CARVING
                 if not self._validate_header(data, pos, sig_name):
                     # False positive! Skip this header.
@@ -376,6 +412,8 @@ class ScanWorker(QThread):
                     candidate_indices.append(found_at)
                     
                 curr_pos = found_at + 1
+                
+                if self._stop_flag: return 0
         
         # Sort candidates by position
         candidate_indices.sort()
@@ -406,18 +444,67 @@ class ScanWorker(QThread):
                 pass
         
         # ─── Footer Search ──────────────────────────────────────────────
-        valid_area = raw[:limit]
-        footer_pos = valid_area.rfind(sig["footer"])
+        file_len = 0
         
-        if footer_pos == -1:
-            # For PDF, rfind might fail if it's huge, but we read max_size.
-            self.log_message.emit(
-                f"   ↳ brak stopki {sig['ext'].upper()} (w analizowanym bloku) – pominięto."
-            )
-            return 0
+        # Special handling for formats without fixed footer (Size-based)
+        if sig["ext"] == ".webp":
+            # RIFF size is at offset 4 (4 bytes, little-endian)
+            # Size indicates "file size - 8 bytes".
+            # So file_len = read_size + 8
+            if len(raw) < 8:
+                return 0
+            try:
+                riff_size = int.from_bytes(raw[4:8], byteorder='little')
+                file_len = riff_size + 8
+                
+                # Sanity check
+                if file_len > sig["max_size"] or file_len < sig["min_size"]:
+                    return 0
+                    
+                # Check if we have enough data
+                if len(raw) < file_len:
+                    # We might need to read more if the chunk wasn't big enough,
+                    # but for now we assume max_size was read sufficient.
+                    # Or we just take what we have if it's close? No, must be exact.
+                     self.log_message.emit(
+                        f"   ↳ ucięty plik WEBP (oczekiwano {file_len} b, mam {len(raw)} b) – pominięto."
+                    )
+                     return 0
+            except Exception:
+                return 0
 
-        # Extract data up to the end of the footer
-        file_len = footer_pos + len(sig["footer"])
+        else:
+            # Standard Footer Search
+            valid_area = raw[:limit]
+            footer_pos = valid_area.rfind(sig["footer"])
+            
+            if footer_pos == -1:
+                # For PDF, rfind might fail if it's huge, but we read max_size.
+                self.log_message.emit(
+                    f"   ↳ brak stopki {sig['ext'].upper()} (w analizowanym bloku) – pominięto."
+                )
+                return 0
+            
+            # Calculate file length based on footer
+            extra_bytes = len(sig["footer"])
+            
+            # ZIP Special Case: Footer is EOCD signature (22 bytes min)
+            if sig["ext"] == ".zip":
+                # EOCD structure: Sig (4) + ... + Comment Len (2) at offset 20
+                eocd_start = footer_pos
+                if eocd_start + 22 <= len(valid_area):
+                    # Parse comment length
+                    try:
+                        comment_len = int.from_bytes(valid_area[eocd_start+20:eocd_start+22], byteorder='little')
+                        extra_bytes = 22 + comment_len
+                    except Exception:
+                        extra_bytes = 22 # Fallback
+                else:
+                    extra_bytes = 22 # Fallback
+            
+            file_len = footer_pos + extra_bytes
+
+        # Extract actual file data
         file_data = raw[:file_len]
 
         # Skip tiny files (likely false positives)
@@ -425,20 +512,73 @@ class ScanWorker(QThread):
         if len(file_data) < min_size:
             return 0
             
-        # ─── EXTRA VALIDATION (JPG SOS) ────────────────────────────────
+        # ─── EXTRA VALIDATION (JPG SOS / ZIP Integrity / Smart Naming) ───
+        
+        final_ext = sig["ext"]
+        smart_name = None
+        
         if sig["ext"] == ".jpg":
-            # Scan for Start Of Scan (SOS) marker: FF DA
-            # Valid JPGs must have image data starting with SOS.
-            # If not found, it's likely just a header+metadata chunk or random noise.
             if b"\xFF\xDA" not in file_data:
-                 self.log_message.emit(
-                    f"   ↳ fałszywy JPG (brak znacznika SOS) – pominięto."
-                )
+                 self.log_message.emit(f"   ↳ fałszywy JPG (brak SOS) – pominięto.")
                  return 0
+            
+            # Smart Naming for JPG
+            if HAS_PILLOW:
+                try:
+                    import io
+                    # Validate by opening
+                    with Image.open(io.BytesIO(file_data)) as img:
+                        img.verify() # fast validation
+                        
+                        # Re-open for exif (verify closes)
+                        with Image.open(io.BytesIO(file_data)) as img:
+                             exif = img.getexif()
+                             if exif:
+                                 # 306 = DateTime, 271 = Make, 272 = Model
+                                 date_str = exif.get(306) # "YYYY:MM:DD HH:MM:SS"
+                                 model = exif.get(272)
+                                 
+                                 name_parts = []
+                                 if date_str:
+                                     # Convert to YYYY-MM-DD
+                                     safe_date = date_str[:10].replace(":", "-")
+                                     name_parts.append(safe_date)
+                                 if model:
+                                     name_parts.append(_clean_filename(str(model)))
+                                     
+                                 if name_parts:
+                                     smart_name = "_".join(name_parts)
+                except Exception:
+                    # Invalid image or PIL error?
+                    # If verify failed, it might be corrupt.
+                    pass
+
+        elif sig["ext"] == ".zip":
+            # Check for DOCX/XLSX by looking for [Content_Types].xml or 'word/' 'xl/' internal folders
+            # Crude check in binary
+            if b"word/" in file_data[:2000] or b"word/document.xml" in file_data:
+                final_ext = ".docx"
+            elif b"xl/" in file_data[:2000] or b"xl/workbook.xml" in file_data:
+                final_ext = ".xlsx"
+            elif b"ppt/" in file_data[:2000]:
+                final_ext = ".pptx"
 
         # Build output filename
         self._files_found += 1
-        filename = f"recovered_{self._files_found:04d}{sig['ext']}"
+        
+        if smart_name:
+            # Check for duplicates
+            base_name = smart_name
+            counter = 0
+            while True:
+                suffix = f"_{counter}" if counter > 0 else ""
+                filename = f"{base_name}{suffix}{final_ext}"
+                if not os.path.exists(os.path.join(self.output_dir, filename)):
+                    break
+                counter += 1
+        else:
+            filename = f"recovered_{self._files_found:04d}{final_ext}"
+            
         filepath = os.path.join(self.output_dir, filename)
 
         try:
@@ -449,10 +589,16 @@ class ScanWorker(QThread):
                 size_str = f"{size_kb/1024:.1f} MB"
             else:
                 size_str = f"{size_kb:.1f} KB"
+            
+            log_extras = ""
+            if final_ext != sig["ext"]:
+                log_extras = f" (wykryto {final_ext})"
+            
             self.log_message.emit(
-                f"💾  Zapisano: {filename}  ({size_str})"
+                f"💾  Zapisano: {filename}  ({size_str}){log_extras}"
             )
             self.file_found.emit(filepath)
+            self.found_offset.emit(start_offset) # Emit absolute offset of the file
             
             return len(file_data)
             
